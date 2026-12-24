@@ -1,0 +1,17 @@
+{
+  "frames": [
+    1,
+    12
+  ],
+  "layers": [
+    {
+      "bone": "Joint",
+      "fade": 3,
+      "xyz_deg": [
+        3,
+        0,
+        0
+      ]
+    }
+  ]
+}

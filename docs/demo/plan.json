@@ -1,0 +1,20 @@
+{
+  "profile": "atsc_1080p_30",
+  "title": "PV Toolkit / Motion Tests",
+  "clips": [
+    {
+      "track": "V1",
+      "file": "guard.mp4",
+      "at": 0,
+      "in": 0,
+      "frames": 150
+    },
+    {
+      "track": "V1",
+      "file": "motion.mp4",
+      "at": 150,
+      "in": 0,
+      "frames": 150
+    }
+  ]
+}

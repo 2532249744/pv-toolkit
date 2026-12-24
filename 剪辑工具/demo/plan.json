@@ -1,0 +1,46 @@
+{
+  "profile": "vertical_hd_30",
+  "title": "Two shots",
+  "clips": [
+    {
+      "track": "V1",
+      "file": "media/A.mp4",
+      "at": 0,
+      "in": 0,
+      "frames": 72
+    },
+    {
+      "track": "V2",
+      "file": "media/B.mp4",
+      "at": 60,
+      "in": 0,
+      "frames": 90,
+      "motion": [
+        [
+          0,
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          12,
+          1,
+          0,
+          0,
+          1,
+          0
+        ],
+        [
+          89,
+          1.04,
+          0,
+          0,
+          1,
+          0
+        ]
+      ]
+    }
+  ]
+}
