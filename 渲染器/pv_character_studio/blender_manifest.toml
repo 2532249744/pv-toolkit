@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+id = "pv_character_studio"
+version = "1.2.0"
+name = "PV Character Studio"
+tagline = "Portrait lighting, material accents and eye tracking"
+maintainer = "PV Toolkit"
+type = "add-on"
+tags = ["Lighting", "Material", "Camera"]
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  ".*",
+  "*.zip",
+  "*.pyc",
+]

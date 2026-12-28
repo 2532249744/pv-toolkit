@@ -1,6 +1,16 @@
 # PV Toolkit
 
-可独立使用的剪辑、动作和 Blender 渲染工具。使用自己的素材和工程，按需选择模块。
+用自己的素材编排表演和运镜，检查画面，再接到 Kdenlive 剪辑。各模块可单独使用。
+
+## 从 1.24 公开版开始
+
+[导演工具上手指南](PV导演工具/README.md) · [10 秒练习计划](PV导演工具/demo/plan.json) · [Blender 插件安装](渲染器/README.md)
+
+1. 想调表情，先用 `coach` 看眼神、嘴角、动作与机位的配合，用 `trace` 查某一帧的具体贡献。
+2. 想拍长镜头，用 `oner` 从现有分镜生成一镜到底方案。缺少动作的地方保留提示。
+3. 已有视频，用 `sight` 生成本地复盘页，或用 `edit` 先搭可编辑的 Kdenlive 离线工程。
+
+公开版提供计划、逐帧控制数据、诊断、通用插件和剪辑适配。角色绑定、动作素材、专用渲染工程和第三方引擎需自行准备。仓库没有附带角色或场景资源。
 
 ## 功能演示
 
@@ -19,8 +29,10 @@
 
 | 模块 | 用途 | 入口 |
 |---|---|---|
-| KCut | 切点、节奏和响度分析，从 JSON 生成 Kdenlive 工程 | [剪辑说明](剪辑工具/使用说明.md) · [示例计划](剪辑工具/demo/plan.json) |
-| MotionKit | 骨架动作微调、版本回退、发束模拟和相交检测 | [插件安装与骨架要求](动作工具/README.md) |
+| PV 导演工具 | 表演叠加诊断、一镜到底、画面复盘、离线剪辑与工程回验 | [操作指南](PV导演工具/README.md) |
+| 角色工作室 1.2 | 材质分区、布光、双眼跟焦、镜头后期 | [插件安装](渲染器/README.md) |
+| KCut | 自适应切点、声音分析、多音轨 Kdenlive 工程 | [剪辑说明](剪辑工具/使用说明.md) · [示例计划](剪辑工具/demo/plan.json) |
+| MotionKit / MotionPolish | 骨架动作微调、四元数去抖、版本回退、发束模拟和相交检测 | [插件安装与骨架要求](动作工具/README.md) |
 | FaceKit | 表情、眨眼与口型通道 | [使用说明](渲染器/FaceKit/使用说明.txt) |
 | PV5 / PV6 | 发片 UV 分析、投影和动画导出 | [发片投影](渲染器/PV6/给其他模型加发片投影.md) |
 | PV7 / StudioKit | 可编辑高模转印、布料、回摆与场景检查 | [工程准备](渲染器/README.md) |
@@ -31,18 +43,22 @@
 
 ~~~powershell
 python .\剪辑工具\kcut.py tips
+python .\PV导演工具\pv.py --help
 python .\pack_motion.py
+python .\pack_studio.py
 python .\渲染器\PV6\attach_shadow.py --help
 python .\渲染器\PV7\tools\pv7.py --help
 ~~~
 
-剪辑端使用 Python 3.9 或更新版本，项目编辑依赖本机 Kdenlive、MLT 和 FFmpeg。声音分析另需 NumPy 和 SciPy。动画和渲染模块面向 Blender 5.3。各项依赖需自行安装。
+导演工具建议 Python 3.11 或更新版本。安装 NumPy、SciPy 和 opencv-python 后，可运行 `python -m unittest discover -s tests -v`。剪辑端使用 Python 3.9 或更新版本，项目编辑依赖本机 Kdenlive、MLT 和 FFmpeg。声音分析另需 NumPy 和 SciPy。动画和渲染模块面向 Blender 5.3。各项依赖需自行安装。
 
 ## 源码范围
 
 这里提供可复用的工具逻辑、文档和简短的合成示例。演示使用原创几何体，未包含第三方角色模型、原版工程、商业音视频或第三方软件。特定功能需要匹配的骨骼、形态键、材质槽和单位。请在工程副本上测试。
 
 请使用有权使用的素材，并在分享自己的工程前检查其中的引用文件和嵌入资源。
+
+准备公开改动时先用 `git diff --cached` 检查实际变更，运行 `python check_public.py` 复核 Git 暂存区。脚本只接受指定数据样例、源码、文档和两份已登记的几何演示，能提示部分私有路径和内嵌数据。授权和来源仍需逐项核对。两款打包脚本均按文件名清单收录源码和许可证。
 
 ## 许可证
 

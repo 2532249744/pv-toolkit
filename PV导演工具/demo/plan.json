@@ -1,0 +1,29 @@
+{
+  "format": "pv-film-1",
+  "fps": 30,
+  "size": [1920, 1080],
+  "source": "练习角色",
+  "root_mode": "in_place",
+  "shots": [
+    {"name":"听见", "start":1, "end":150, "view":"half"},
+    {"name":"回应", "start":151, "end":300, "view":"front"}
+  ],
+  "segments": [
+    {"clip":"等候", "kind":"idle", "start":1, "end":150, "mood":"focus"},
+    {"clip":"回望", "kind":"turn_in_place", "start":151, "end":300, "mood":"warm"}
+  ],
+  "expressions": {"01 嘴角":[[1,0],[90,-0.18],[230,0.08]]},
+  "performance": {
+    "style":"quiet",
+    "seed":7,
+    "cues":[{"frame":90, "pose":"悲伤", "amount":0.42, "attack":0.55, "release":0.85}]
+  },
+  "optics":{"enabled":true},
+  "face":{"tracks":{
+    "yaw":[{"frame":1,"value":0},{"frame":141,"value":0},{"frame":145,"value":0.35},{"frame":171,"value":0.08}],
+    "corner_L":[{"frame":1,"value":0},{"frame":90,"value":-0.16},{"frame":215,"value":0.13}],
+    "spark":[{"frame":1,"value":1},{"frame":90,"value":0.84},{"frame":215,"value":1.08}]
+  }},
+  "soundtrack":{"sync":"manual","beats":[0,75,150,225]},
+  "post":{"grade":{"contrast":1.025,"saturation":0.97}}
+}

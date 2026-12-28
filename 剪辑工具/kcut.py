@@ -1,11 +1,14 @@
 """KCut: a small command line adapter to the installed Kdenlive MLT + FFmpeg tools."""
 from __future__ import annotations
-import argparse, json, math, os, re, shutil, subprocess, sys, time, uuid
+import argparse, json, math, os, re, shutil, subprocess, sys, tempfile, time, uuid
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 PROFILES=("vertical_hd_30","vertical_hd_60","atsc_1080p_30","atsc_1080p_60","square_1080p_30","square_1080p_60")
+_SIZES={"vertical_hd":(1080,1920,"Vertical HD"),"atsc_1080p":(1920,1080,"HD 1080p"),
+        "square_1080p":(1080,1080,"Square 1080p")}
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -19,7 +22,6 @@ def apps():
     roots = [Path(os.environ["KDENLIVE_BIN"])] if os.getenv("KDENLIVE_BIN") else []
     roots += [Path(p).parent for n in ("kdenlive","melt") if (p:=shutil.which(n))]
     roots += [Path("C:/Program Files/kdenlive/bin"),Path("C:/Program Files/KDE/bin")]
-    roots += sorted((Path.home()/"Downloads").glob("kdenlive*standalone*/bin"),reverse=True)
     bindir = next((b for b in roots if (b/"melt.exe").is_file() and (b/"kdenlive.exe").is_file()),None)
     def get(name):
         if bindir and (bindir/(name+".exe")).is_file():
@@ -52,12 +54,13 @@ def new(name,extensions):
 
 def info(path):
     p=existing(path)
-    fields="stream=index,codec_type,codec_name,width,height,avg_frame_rate,display_aspect_ratio,pix_fmt,color_transfer,color_space,color_primaries,channels,sample_rate,duration,nb_frames,start_time,bit_rate:stream_disposition=attached_pic:stream_side_data=rotation"
-    meta=json.loads(run("ffprobe","-v","error","-show_entries","format=duration:"+fields,"-of","json",p)[0])
+    fields="stream=index,codec_type,codec_name,width,height,avg_frame_rate,display_aspect_ratio,pix_fmt,color_transfer,color_space,color_primaries,channels,sample_rate,duration,duration_ts,time_base,nb_frames,start_time,bit_rate:stream_disposition=attached_pic:stream_side_data=rotation"
+    meta=json.loads(run("ffprobe","-v","error","-show_entries","format=duration,format_name:"+fields,"-of","json",p)[0])
     streams=meta["streams"]
     video=next((s for s in streams if s["codec_type"]=="video" and not s["disposition"].get("attached_pic")),None)
     audio=next((s for s in streams if s["codec_type"]=="audio"),None)
-    return {"file":str(p),"seconds":float(meta["format"]["duration"]),"video":video,"audio":audio}
+    return {"file":str(p),"seconds":float(meta["format"]["duration"]),"video":video,"audio":audio,
+            "container":meta["format"].get("format_name"),"audio_tracks":sum(s["codec_type"]=="audio" for s in streams)}
 
 def prop(node,props):
     for key,value in props.items():
@@ -79,8 +82,9 @@ def num(x,lo,hi):
     check(type(x) in (float,int) and math.isfinite(x) and lo<=x<=hi, f"数值超出 {lo}…{hi} 范围 {x}")
     return x
 
-def keys(arr,duration):
-    check(isinstance(arr,list) and arr and arr[0][0]==0, "关键帧数组从片段局部第 0 帧开始")
+def keys(arr,duration,width=6):
+    check(isinstance(arr,list) and arr and all(isinstance(row,list) and len(row)==width for row in arr)
+          and arr[0][0]==0, f"关键帧每行 {width} 项，从片段局部第 0 帧开始")
     last=-1
     for row in arr:
         f=nframe(row[0])
@@ -93,8 +97,9 @@ def effects(node,c,d,audio,w,h,ar):
     if audio:
         gain=c.get("gain",0)
         if isinstance(gain,list):
-            v=";".join(f"{i+offset}={num(g,-100,30)}" for i,g in keys(gain,d))
-        elif gain==0:
+            # MLT volume.level uses linear dB interpolation on the source clock.
+            v=";".join(f"{i+offset}={num(g,-100,30)}" for i,g in keys(gain,d,2))
+        elif num(gain,-100,30)==0:
             return
         else:
             v=f"{offset}={num(gain,-100,30)}"
@@ -119,51 +124,189 @@ def effects(node,c,d,audio,w,h,ar):
                  rotate_anchor=f"{offset}=0.5 0.5 0 0",rotate_center=1,distort=0,compositing=0,shutter_angle=num(c.get("shutter",0),0,360),
                  samples=4 if c.get("shutter") else 1)
 
-def build(spec,target):
+def _rate(value):
+    check(type(value)==int or isinstance(value,str) and re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*",value),
+          'fps 应为正整数或精确分数，例如 "24000/1001"')
+    rate=Fraction(value)
+    check(0<rate.numerator<=2147483647 and rate.denominator<=2147483647,"fps 超出 MLT 正整数范围")
+    return rate
+
+def _json_rate(rate):
+    return rate.numerator if rate.denominator==1 else str(rate)
+
+def _geometry(spec):
+    w,h=spec["width"],spec["height"]
+    check(all(type(n)==int and 0<n<=2147483647 and n%2==0 for n in (w,h)),"宽和高应为正偶数")
+    return w,h,_rate(spec["fps"])
+
+def _profile(spec):
+    # Mirror the six bundled profiles so planning also works without installed media tools.
+    if isinstance(spec,str) and spec in PROFILES:
+        preset,rate=spec.rsplit("_",1)
+        w,h,title=_SIZES[preset]
+        fps=Fraction(rate)
+        description=f"{title} {fps} fps"
+    else:
+        check(isinstance(spec,dict) and set(spec)=={"width","height","fps"},"profile 应为预设名或包含 width、height、fps 的对象")
+        w,h,fps=_geometry(spec)
+        description=f"KCut {w}x{h} {fps} fps"
+    aspect=Fraction(w,h)
+    attrs=dict(description=description,frame_rate_num=fps.numerator,frame_rate_den=fps.denominator,
+               width=w,height=h,progressive=1,sample_aspect_num=1,sample_aspect_den=1,
+               display_aspect_num=aspect.numerator,display_aspect_den=aspect.denominator,colorspace=709)
+    return {k:str(v) for k,v in attrs.items()},w,h,fps
+
+def _declared(meta,fps):
+    if isinstance(meta,dict) and meta.get("audio") is True:
+        check(set(meta)=={"audio","frames","fps"} and _rate(meta["fps"])==fps
+              and 0<nframe(meta["frames"])<=2147483647,"拟音声明须有正确的 fps 与 frames")
+        return dict(audio=True,frames=meta["frames"],fps=_json_rate(fps))
+    check(isinstance(meta,dict) and set(meta)=={"width","height","fps","frames"},
+          "media 每项必须声明无声视频的 width、height、fps、frames")
+    w,h,rate=_geometry(meta)
+    check(rate==fps,"media 帧率应与工程一致，以便按帧剪辑")
+    frames=nframe(meta["frames"])
+    check(0<frames<=2147483647,"media 帧数应为正整数且在 MLT 范围内")
+    return dict(width=w,height=h,fps=_json_rate(rate),frames=frames)
+
+def _verify_media(a,meta):
+    v=a["video"]
+    name=a["file"]
+    if meta.get("audio"):
+        s=a["audio"]
+        check(Path(name).suffix.lower()==".wav" and a.get("container","wav")=="wav" and
+              a.get("audio_tracks",1)==1 and not v and s and s["index"]==0
+              and int(s.get("sample_rate",0))==48000 and s.get("channels")==2,
+              f"{name} 应为 48 kHz 双声道 WAV")
+        measured=_audio_duration(a)*_rate(meta["fps"])
+        check(measured>0 and abs(measured-meta["frames"])<=1,
+              f"{name} 拟音时长与声明不符")
+        return
+    check(v and not a["audio"],f"{name} 必须为无声视频")
+    check((v["width"],v["height"])==(meta["width"],meta["height"]),f"{name} 尺寸与 media 不符")
+    check(v.get("color_transfer") not in ("smpte2084","arib-std-b67"),"此项目为 SDR，请先明确 HDR 转换方案")
+    try:
+        fps=Fraction(v.get("avg_frame_rate",""))
+        frames=int(v.get("nb_frames",""))
+    except (ValueError,TypeError,ZeroDivisionError):
+        raise ValueError(f"{name} 无法核验准确帧率和帧数") from None
+    check(fps==_rate(meta["fps"]),f"{name} 帧率与 media 不符")
+    check(frames==meta["frames"],f"{name} 帧数与 media 不符")
+
+def _media_path(base,name):
+    check(isinstance(name,str) and name.strip() and "\x00" not in name,"素材路径不能为空")
+    return (base/name).resolve()
+
+def _audio_duration(asset):
+    s=asset["audio"]
+    check(s,f"{asset['file']} 缺少可用音轨")
+    try:
+        if s.get("duration_ts") not in (None,"N/A") and s.get("time_base"):
+            return int(s["duration_ts"])*Fraction(s["time_base"])
+        sec=s.get("duration")
+        if sec in (None,"N/A"):sec=asset["seconds"]
+        return Fraction(str(sec))
+    except (KeyError,TypeError,ValueError,OverflowError,ZeroDivisionError):
+        raise ValueError(f"{asset['file']} 音轨时长无法核实") from None
+def _audio_spec(asset,fps):
+    s=asset["audio"]
+    duration=_audio_duration(asset)
+    # Decimal ffprobe durations have only six places, unlike exact time-base ticks.
+    if s.get("duration_ts") in (None,"N/A") or not s.get("time_base"):
+        duration-=Fraction(1,2000000)
+    total=math.ceil(duration*fps)
+    check(0<total<=2147483647,"音轨时长无效")
+    return dict(frames=total,index=nframe(s["index"]))
+
+def build(spec,target,offline=False):
     source=existing(spec)
     data=json.loads(source.read_text(encoding="utf-8-sig"))
-    check(set(data)<={"profile","clips","title"},"工程字段只支持 profile、title、clips")
+    check(type(offline)==bool,"offline 必须为布尔值")
+    check(isinstance(data,dict) and set(data)<={"profile","clips","title","media"},"工程字段只支持 profile、title、clips、media")
+    check(isinstance(data.get("clips"),list),"需要 clips 列表")
     profile=data.get("profile","vertical_hd_30")
-    check(profile in PROFILES,"需要 1080 横屏、竖屏或方形 30/60 fps 预设")
-    check(APP["melt"],"需要 Kdenlive 的 melt.exe")
-    pf=Path(APP["melt"]).parent.parent/"share"/"mlt"/"profiles"/profile
-    prof=dict(line.split("=",1) for line in pf.read_text().splitlines() if "=" in line)
-    fps=int(prof["frame_rate_num"]); w=int(prof["width"]); h=int(prof["height"])
+    prof,w,h,fps=_profile(profile)
+    if isinstance(profile,dict):profile=prof["description"]
+    declarations={}
+    check(isinstance(data.get("media",{}),dict),"media 应为按素材路径索引的对象")
+    for filename,meta in data.get("media",{}).items():
+        p=_media_path(source.parent,filename)
+        check(p not in declarations,f"media 路径重复 {filename}")
+        declarations[p]=_declared(meta,fps)
+        check(not meta.get("audio") or p.suffix.lower()==".wav","拟音声明仅支持 WAV")
     root=ET.Element("mlt",{"LC_NUMERIC":"C","producer":"main_bin","version":"7.43.0"})
     ET.SubElement(root,"profile",prof)
     uid="{"+str(uuid.uuid4())+"}"
     target=new(target,{".kdenlive"})
+    check(target not in declarations,"工程路径不能覆盖预留的素材路径")
     doc=str(time.time_ns()//1000000)
-    assets={}; tracks={t:[] for t in ("A2","A1","V1","V2")}
+    clips=data["clips"]
+    check(all(isinstance(c,dict) and isinstance(c.get("track"),str)
+              and re.fullmatch("A[1-8]|V[12]",c["track"]) and "frames" in c and "file" in c
+              for c in clips),"片段须含 file、frames 和 track（A1–A8、V1、V2）")
+    n_audio=max([2]+[int(c["track"][1]) for c in clips if c["track"].startswith("A")])
+    tracks={f"A{i}":[] for i in range(n_audio,0,-1)}
+    tracks.update(V1=[],V2=[])
+    assets={}
     for c in data["clips"]:
         t=c["track"]
-        check(t in tracks,"track 只能为 A1、A2、V1、V2")
         audio=t.startswith("A")
-        check(set(c)<=({"track","file","at","in","frames"}|({"gain"} if audio else {"eq","motion","fit","smooth","shutter"})),f"{t} 有未知属性")
-        p=existing(source.parent/c["file"])
+        check(set(c)<=({"track","file","at","in","frames","name"}|({"gain"} if audio else {"eq","motion","fit","smooth","shutter"})),f"{t} 有未知属性")
+        if "name" in c:
+            check(isinstance(c["name"],str) and c["name"].strip() and not re.search(r"[\x00-\x1f]",c["name"]),"镜头名须为非空单行文本")
+        p=_media_path(source.parent,c["file"])
+        meta=declarations.get(p)
+        check(not meta or audio==bool(meta.get("audio")),f"{p.name} 声明的类型与轨道不符")
+        check(not offline or meta or audio,f"离线工程需要在 media 声明视频 {p.name}")
         if p not in assets:
-            a=info(p)
+            if offline and meta:
+                check(not p.exists() or p.is_file(),f"素材路径不是文件 {p}")
+                if audio:
+                    a=dict(file=str(p),video=None,audio=dict(index=0))
+                else:
+                    a=dict(file=str(p),video=dict(index=0,width=meta["width"],height=meta["height"]),audio=None)
+            else:
+                a=info(existing(p))
+                if meta:_verify_media(a,meta)
+            a["meta"]=meta
+            a["length"]=meta["frames"] if meta else math.ceil(a["seconds"]*fps-.0001)
+            a["audio_spec"]=None
+            a["used_video"]=False
             a.update(id=str(4+len(assets)),uuid="{"+str(uuid.uuid4())+"}",
                      path=Path(os.path.relpath(p,target.parent)).as_posix() if p.anchor==target.anchor else p.as_posix())
             assets[p]=a
         a=assets[p]; stream=a["audio" if audio else "video"]
         check(stream,f"{p.name} 缺少 {t} 需要的流")
         if not audio:
+            a["used_video"]=True
             check(stream.get('color_transfer') not in ('smpte2084','arib-std-b67'),"此项目为 SDR，请先明确 HDR 转换方案")
         at=nframe(c.get("at",0)); start=nframe(c.get("in",0)); d=nframe(c["frames"])
-        total=math.ceil(float(stream.get("duration",a["seconds"]))*fps-0.0001)
+        if audio:
+            a["audio_spec"]=dict(frames=meta["frames"],index=0) if meta else _audio_spec(a,fps)
+            total=a["audio_spec"]["frames"]
+            a["length"]=max(a["length"],total)
+        else:
+            total=a["length"] if meta else math.ceil(float(stream.get("duration",a["seconds"]))*fps-0.0001)
         check(d and start+d<=total,f"{p.name} 取段 {start}+{d} 超出 {total} 帧")
         tracks[t].append((at,d,start,c,a))
     check(tracks['V1'] or tracks['V2'],"至少要有一段视频")
-    length=max(at+d for items in tracks.values() for at,d,*_ in items)
+    length=max(at+d for items in (tracks["V1"],tracks["V2"]) for at,d,*_ in items)
+    check(all(at+d<=length for t,items in tracks.items() if t.startswith("A") for at,d,*_ in items),
+          "音频超过视频结束帧，请缩短音频片段或补足画面")
+    for a in assets.values():
+        if not a["used_video"]:a["length"]=a["audio_spec"]["frames"]
+    check(length<=2147483647,"工程超出 MLT 帧数范围")
     last=str(length-1)
-    def chain(a,identifier,kind):
-        total=math.ceil(a["seconds"]*fps-.0001)
+    def chain(a,identifier,kind,name=None):
+        total=a["length"]
         e=ET.SubElement(root,"chain",id=identifier,out=str(total-1))
         prop(e,dict(length=total,eof="pause",resource=a["path"],mlt_service="avformat",
                     audio_index=a["audio"]["index"] if a["audio"] and kind!="V" else -1,
-                    video_index=a["video"]["index"] if a["video"] and kind!="A" else -1))
-        kde(e,clipname=Path(a["file"]).name,folderid=-1,id=a["id"],control_uuid=a["uuid"],clip_type=0)
+                    video_index=a["video"]["index"] if a["used_video"] and kind!="A" else -1))
+        if a["meta"]:prop(e,{"kcut:media":json.dumps(a["meta"],separators=(",",":"))})
+        if a["audio_spec"] and kind!="V":
+            prop(e,{"kcut:audio":json.dumps(a["audio_spec"],separators=(",",":"))})
+        kde(e,clipname=name or Path(a["file"]).name,folderid=-1,id=a["id"],control_uuid=a["uuid"],clip_type=0)
     bg=ET.SubElement(root,"producer",{"id":"black","in":"0","out":last})
     prop(bg,dict(length=2147483647,eof="continue",resource="black",mlt_service="color",mlt_image_format="rgba"))
     kde(bg,playlistid="black_track")
@@ -172,8 +315,8 @@ def build(spec,target):
     for i,(t,clips) in enumerate(tracks.items()):
         audio=t[0]=="A"
         clips.sort(key=lambda item:item[0])
-        for j,(*_,a) in enumerate(clips):
-            chain(a,f"c{i}_{j}",t[0])
+        for j,(*_,c,a) in enumerate(clips):
+            chain(a,f"c{i}_{j}",t[0],c.get("name"))
         pl=ET.SubElement(root,"playlist",id=f"p{i}")
         blank=ET.SubElement(root,"playlist",id=f"p{i}b")
         if audio:
@@ -184,6 +327,7 @@ def build(spec,target):
             if at>cursor: ET.SubElement(pl,"blank",length=str(at-cursor))
             ent=ET.SubElement(pl,"entry",{"producer":f"c{i}_{j}","in":str(start),"out":str(start+d-1)})
             kde(ent,id=a["id"])
+            if "name" in c:kde(ent,clipname=c["name"])
             v=a["video"] or {}
             dar=v.get("display_aspect_ratio","0:1")
             ar=float(Fraction(dar.replace(':','/'))) if dar and dar!="N/A" else 0
@@ -200,15 +344,15 @@ def build(spec,target):
     seq=ET.SubElement(root,"tractor",{"id":"sequence","in":"0","out":last})
     kde(seq,uuid=uid,id=3,folderid=2,clipname=data.get("title","Sequence 1"),producer_type=17,
         control_uuid="{"+str(uuid.uuid4())+"}",clip_type=0,duration=length,maxduration=length)
-    sp=dict(activeTrack=2,audioChannels=2,audioTarget=1,documentuuid=uid,hasAudio=1,hasVideo=1,
-            position=0,tracks=4,tracksCount=4,videoTarget=2,zonein=0,zoneout=length,zoom=2 if length<=8*fps else 6,groups="[]",guides="[]")
+    sp=dict(activeTrack=n_audio,audioChannels=2,audioTarget=n_audio-1,documentuuid=uid,hasAudio=1,hasVideo=1,
+            position=0,tracks=len(tracks),tracksCount=len(tracks),videoTarget=n_audio,zonein=0,zoneout=length,zoom=2 if length<=8*fps else 6,groups="[]",guides="[]")
     prop(seq,{"kdenlive:sequenceproperties."+k:v for k,v in sp.items()})
     ET.SubElement(seq,"track",producer="black")
-    for i in range(4):ET.SubElement(seq,"track",producer=f"tr{i}")
-    for i in range(4):
+    for i in range(len(tracks)):ET.SubElement(seq,"track",producer=f"tr{i}")
+    for i in range(len(tracks)):
         t=ET.SubElement(seq,"transition",id=f"trans{i}")
-        prop(t,dict(a_track=0,b_track=i+1,always_active=1,internal_added=237,mlt_service="mix" if i<2 else "qtblend"))
-        if i<2:prop(t,dict(sum=1,accepts_blanks=1,kdenlive_id="mix"))
+        prop(t,dict(a_track=0,b_track=i+1,always_active=1,internal_added=237,mlt_service="mix" if i<n_audio else "qtblend"))
+        if i<n_audio:prop(t,dict(sum=1,accepts_blanks=1,kdenlive_id="mix"))
     main=ET.SubElement(root,"playlist",id="main_bin")
     prop(main,{"kdenlive:folder.-1.2":"Sequences","xml_retain":1})
     props=dict(activetimeline=uid,opensequences=uid,uuid=uid,documentid=doc,profile=profile,version="1.1",compositing=1,
@@ -216,13 +360,14 @@ def build(spec,target):
     prop(main,{"kdenlive:docproperties."+k:v for k,v in props.items()})
     ET.SubElement(main,"entry",{"producer":"sequence","in":"0","out":last})
     for a in assets.values():
-        ET.SubElement(main,"entry",{"producer":"bin"+a["id"],"in":"0","out":str(math.ceil(a["seconds"]*fps-.0001)-1)})
+        ET.SubElement(main,"entry",{"producer":"bin"+a["id"],"in":"0","out":str(a["length"]-1)})
     tr=ET.SubElement(root,"tractor",{"id":"project","in":"0","out":last})
     kde(tr,projectTractor=1)
     ET.SubElement(tr,"track",{"producer":"sequence","in":"0","out":last})
     ET.indent(root)
     with target.open("xb") as f:ET.ElementTree(root).write(f,encoding="utf-8",xml_declaration=True)
-    return dict(file=str(target),fps=fps,frames=length,clips=len(data["clips"]),sources=len(assets))
+    return dict(file=str(target),fps=_json_rate(fps),frames=length,clips=len(data["clips"]),sources=len(assets),
+                width=w,height=h,offline=offline,audio_tracks=sum(bool(items) for t,items in tracks.items() if t.startswith("A")))
 
 def doctor():
     from importlib.util import find_spec
@@ -239,18 +384,61 @@ def doctor():
 def to_frames(t,fps):
     if t.isdigit():return int(t)
     h,m,s=t.replace(",",".").split(":")
-    return round((int(h)*3600+int(m)*60+float(s))*fps)
+    return round((int(h)*3600+int(m)*60+Fraction(s))*fps)
+
+def _project_profile(root):
+    node=root.find("profile")
+    check(node is not None,"缺少工程 profile")
+    attrs=node.attrib
+    name=root.findtext(".//property[@name='kdenlive:docproperties.profile']")
+    if name in PROFILES:
+        spec=name
+    else:
+        # A Kdenlive re-save can change the custom profile ID. Never pass that
+        # ID or arbitrary XML strings to melt as a path or a configuration.
+        spec=dict(width=int(attrs["width"]),height=int(attrs["height"]),
+                  fps=attrs["frame_rate_num"]+"/"+attrs["frame_rate_den"])
+    prof,w,h,fps=_profile(spec)
+    check(all(attrs.get(k)==v for k,v in prof.items() if k!="description"),
+          "工程 profile 不一致，需逐行、方形像素、Rec.709 且显示比例匹配")
+    return (name if name in PROFILES else prof),w,h,fps
+
+@contextmanager
+def _mlt_profile(profile):
+    if isinstance(profile,str):
+        check(profile in PROFILES,"不支持的预设")
+        yield profile
+        return
+    with tempfile.TemporaryDirectory(prefix="kcut-profile-") as folder:
+        file=Path(folder)/"profile"
+        file.write_text("".join(f"{k}={v}\n" for k,v in profile.items()),encoding="ascii",newline="\n")
+        yield file.as_posix()
+
+def _check_sources(root,path,fps):
+    checked={}; audio={}
+    for chain in root.findall("chain"):
+        resource=chain.findtext("property[@name='resource']")
+        check(resource and (path.parent/resource).is_file(),f"素材缺失或不是本地文件 {resource}")
+        declaration=chain.findtext("property[@name='kcut:media']")
+        if declaration is not None:
+            p=(path.parent/resource).resolve()
+            meta=_declared(json.loads(declaration),fps)
+            if p not in checked:
+                _verify_media(info(p),meta)
+                checked[p]=meta
+            check(checked[p]==meta,f"工程中同一素材的声明不一致 {p.name}")
+        spec=chain.findtext("property[@name='kcut:audio']")
+        if spec is not None and declaration is None:
+            p=(path.parent/resource).resolve()
+            if p not in audio:audio[p]=_audio_spec(info(p),fps)
+            check(audio[p]==json.loads(spec) and str(audio[p]["index"])==chain.findtext("property[@name='audio_index']"),
+                  f"{p.name} 音轨或时长已变化，请重建工程")
 
 def render(project,output,start,count,preview):
     path=existing(project)
     check(path.suffix.lower()==".kdenlive","需要本地 .kdenlive 工程")
     root=ET.parse(path).getroot()
-    prof=root.find("profile").attrib
-    fps=int(prof["frame_rate_num"])
-    check(int(prof["frame_rate_den"])==1,"仅支持整数帧率")
-    profile=root.findtext(".//property[@name='kdenlive:docproperties.profile']")
-    check(profile in PROFILES,"请使用本工具支持的工程预设")
-    w,h=int(prof["width"]),int(prof["height"])
+    profile,w,h,fps=_project_profile(root)
     tractors=root.findall("tractor")
     seqs=[t for t in tractors if t.find("property[@name='kdenlive:uuid']") is not None]
     check(len(seqs)==1,"仅支持单序列工程")
@@ -262,8 +450,7 @@ def render(project,output,start,count,preview):
     start=nframe(start)
     count=nframe(count) if count is not None else duration-start
     check(0<count and start+count<=duration,f"范围越界，工程共 {duration} 帧")
-    for p in root.findall("chain/property[@name='resource']"):
-        check(p.text and (path.parent/p.text).is_file(),f"素材缺失或不是本地文件 {p.text}")
+    _check_sources(root,path,fps)
     audio=any(pl.findtext("property[@name='kdenlive:audio_track']")=="1" and pl.find("entry") is not None
               for pl in root.findall("playlist"))
     # Keep the project canvas. Smaller MLT consumer geometry would crop qtblend pixel keyframes.
@@ -272,24 +459,31 @@ def render(project,output,start,count,preview):
     raw=tmp.with_suffix(".mov") if audio else tmp
     try:
         opts=["acodec=pcm_s16le","frequency=48000","channels=2"] if audio else ["an=1"]
-        _,err=run("melt","-silent","-profile",profile,"xml:"+path.as_posix(),f"in={start}",f"out={start+count-1}",
-                  "-consumer","avformat:"+raw.as_posix(),"real_time=-1","vcodec=libx264","threads=6",
-                  "preset=ultrafast" if preview else "preset=fast","crf=21" if preview else "crf=17",
-                  "pix_fmt=yuv420p","movflags=+faststart",f"s={w}x{h}",*opts)
+        with _mlt_profile(profile) as mlt_profile:
+            _,err=run("melt","-silent","-profile",mlt_profile,"xml:"+path.as_posix(),f"in={start}",f"out={start+count-1}",
+                      "-consumer","avformat:"+raw.as_posix(),"real_time=-1","vcodec=libx264","threads=6",
+                      "preset=ultrafast" if preview else "preset=fast","crf=21" if preview else "crf=17",
+                      "pix_fmt=yuv420p","movflags=+faststart",f"s={w}x{h}",*opts)
         check(raw.is_file(),"未生成文件 "+err[-800:])
         if audio:
             # Avoid extra AAC padding from the bundled MLT MP4 consumer.
+            samples=round(48000*count/fps)
             run("ffmpeg","-v","error","-n","-i",raw,"-map","0:v:0","-map","0:a:0","-c:v","copy",
-                "-af",f"atrim=end_sample={round(48000*count/fps)}","-c:a","aac","-b:a","192k","-movflags","+faststart",tmp)
+                "-af",f"apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB",
+                "-ar","48000","-ac","2","-c:a","aac","-b:a","192k","-movflags","+faststart",tmp)
         m=info(tmp); v=m["video"]
         check(v and int(v.get("nb_frames",0))==count and (v["width"],v["height"])==(w,h) and
               Fraction(v["avg_frame_rate"])==fps,"导出帧数或预设不符 "+str(v))
-        check(not audio or m["audio"],"没有输出计划中的音轨")
+        check(bool(m["audio"])==audio,"音轨与计划不一致")
         if audio:
-            check(abs(float(m["audio"]["duration"])-count/fps)<0.002,"音频长度不符，请核对源文件时间戳")
+            s=m["audio"]
+            check(s["codec_name"]=="aac" and int(s["sample_rate"])==48000 and s["channels"]==2,"应输出 48 kHz 双声道 AAC")
+            check(abs(float(s["duration"])-count/fps)<0.002 and
+                  abs(float(s.get("start_time",0))-float(v.get("start_time",0)))<0.002,
+                  "音频起点或长度不符，请核对源文件时间戳")
         check(not dest.exists(),"输出文件已存在")
         tmp.rename(dest)
-        result=dict(file=str(dest),size=[w,h],fps=fps,start=start,frames=count,seconds=m["seconds"],audio=bool(m["audio"]))
+        result=dict(file=str(dest),size=[w,h],fps=_json_rate(fps),start=start,frames=count,seconds=m["seconds"],audio=bool(m["audio"]))
         notices=[l for l in err.splitlines() if re.search(r'\b(error|invalid|failed|missing|not found)\b',l,re.I) and "libmltsox" not in l]
         if notices:result["warnings"]=notices[:4]
         return result
@@ -380,8 +574,8 @@ def main():
         return q
     command("doctor","检查本机工具与滤镜")
     command("probe","查询媒体编码、帧率、色彩标签和音轨")
-    q=sub.add_parser("tips",help="按需查阅剪辑经验。无参数列出主题，tips sync 查看同步方法")
-    q.add_argument("topic",nargs="?",help="单个主题，如 audio、sync、mix、motion")
+    q=sub.add_parser("tips",help="按需查阅剪辑经验。无参数列出主题，tips audio 查看音频建议")
+    q.add_argument("topic",nargs="?",help="单个主题，如 audio、sync、mix")
     q=command("audio","测节拍和音量回升。用 --at 秒检查音画落点，--pitch 估算主导音高",False)
     q.add_argument("--start",type=float,help="分析起点秒数。默认从头，指定 --at 时提前至多 1.5 秒")
     q.add_argument("--seconds",type=float,help="分析 0.2 到 120 秒，默认 120 秒，指定 --at 时默认 3.5 秒")
@@ -392,13 +586,22 @@ def main():
     q.add_argument("--details",help="保存完整曲线及瞬态时间列表 .json")
     q.epilog="例子见 tips audio。按需加载 NumPy 和 SciPy。每次分析第一条音轨，默认只打印摘要。"
     q=command("project","剪辑计划 JSON → 可编辑的 .kdenlive",True)
+    q.add_argument("--offline",action="store_true",help="按 media 声明预留无声视频，已有音频仍用 ffprobe 核对")
     q.formatter_class=argparse.RawDescriptionHelpFormatter
     q.epilog="""示例见脚本旁的 demo/plan.json。file 路径相对 JSON，帧号从 0 起，按工程帧率。
+离线建项时提供预留素材的准确帧数。可用正偶数画幅，fps 如 24 或 "24000/1001"。
+{"profile":{"width":3072,"height":3840,"fps":24},
+ "media":{"film.mp4":{"width":3072,"height":3840,"fps":24,"frames":72}},
+ "clips":[{"track":"V1","name":"开场","file":"film.mp4","frames":72}]}
+常规建项会核对已声明的素材，未声明的素材仍按实际媒体读取。
 {"profile":"vertical_hd_30","clips":[
  {"track":"V1","file":"a.mp4","at":0,"in":0,"frames":60,"fit":"cover",
   "motion":[[0,1,0,0,1,0],[59,1.1,0,0,1,0]],"smooth":true,"shutter":120},
  {"track":"A1","file":"a.mp4","at":0,"in":0,"frames":60,"gain":-2}]}
-V1/V2 只取画面，A1/A2 只取音频。同轨不可重叠。
+V1/V2 只取画面，A1–A8 取首条音轨。现有本地音频不放入 media。
+预留 48 kHz 双声道拟音时在 media 加 "fx/name.wav":{"audio":true,"frames":12,"fps":24}。
+同轨不可重叠，声音不能长于画面。gain 关键帧按片段局部帧线性插值，-100 至 +30 dB。
+例：[[0,-100],[5,-6],[53,-6],[59,-100]] 为 60 帧片段的淡入淡出。
 motion 行为 [局部帧,倍率,横移比例,纵移比例,不透明度,旋转度]。
 gain 是 dB 数值或 [[0,-3],[59,-9]]。预设有 """+", ".join(PROFILES)
     q=command("render","本地可信工程 → MP4。区间用工程帧号，--preview 保留构图并使用较快编码",True)
@@ -408,7 +611,9 @@ gain 是 dB 数值或 [[0,-3],[59,-9]]。预设有 """+", ".join(PROFILES)
     q=command("frames","视频 → JPG 或 PNG 画格表。按源文件帧号取样，返回帧号与时间",True)
     for k,d in [("start",0),("step",1),("count",12),("cols",4)]:q.add_argument("--"+k,type=int,default=d)
     q=command("cuts","按画面变化强度列出候选切点，最多返回前 100 个")
-    q.add_argument("--threshold",type=float,default=.3)
+    q.add_argument("--threshold",type=float,help="固定阈值默认 0.3，自适应模式的最低变化量默认 0.043")
+    q.add_argument("--adaptive",action="store_true",help="按局部运动强度检测硬切，过滤短闪，返回源帧号和时间戳（需要 NumPy）")
+    q.add_argument("--min-gap",type=int,help="自适应模式下相邻切点最少间隔的源帧数，默认 4")
     q=command("wave","音频或视频 → 波形和频谱 PNG，时间单位为秒",True)
     q.add_argument("--start",type=float,default=0)
     q.add_argument("--seconds",type=float,default=15)
@@ -421,10 +626,16 @@ gain 是 dB 数值或 [[0,-3],[59,-9]]。预设有 """+", ".join(PROFILES)
         return kcut_audio.analyze(sys.modules[__name__],a)
     if a.cmd=="doctor":return doctor()
     if a.cmd=="probe":return info(a.input)
-    if a.cmd=="project":return build(a.input,a.output)
+    if a.cmd=="project":return build(a.input,a.output,offline=a.offline)
     if a.cmd=="render":return render(a.input,a.output,a.start,a.frames,a.preview)
     if a.cmd=="frames":return sheet(a.input,a.output,a.start,a.step,a.count,a.cols)
-    if a.cmd=="cuts":return cuts(a.input,a.threshold)
+    if a.cmd=="cuts":
+        if a.adaptive:
+            sys.dont_write_bytecode=True
+            from adaptive_cuts import detect
+            return detect(APP["ffmpeg"],info(a.input),a.threshold,4 if a.min_gap is None else a.min_gap)
+        check(a.min_gap is None,"--min-gap 需要同时指定 --adaptive")
+        return cuts(a.input,.3 if a.threshold is None else a.threshold)
     if a.cmd=="wave":return wave(a.input,a.output,a.start,a.seconds)
     if a.cmd=="check":return inspect_file(a.input)
 

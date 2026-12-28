@@ -19,9 +19,12 @@ def main():
     for name, archive in ADDONS:
         folder = ROOT / "动作工具" / name
         with ZipFile(dest / archive, "x", compression=ZIP_DEFLATED) as out:
-            for f in sorted(folder.rglob("*")):
-                if f.is_file() and not f.is_symlink() and f.suffix in (".py", ".html"):
-                    out.write(f, f.relative_to(folder.parent).as_posix())
+            out.write(ROOT / 'LICENSE', f'{name}/LICENSE')
+            for source in ('__init__.py', 'core.py', 'hair.py', 'natural.py', 'performance.py'):
+                f = folder / source
+                if f.is_symlink() or f.resolve().parent != folder.resolve():
+                    parser.error(f"Linked file {source}")
+                out.write(f, f'{name}/{source}')
         print(dest / archive)
 
 if __name__ == "__main__":
